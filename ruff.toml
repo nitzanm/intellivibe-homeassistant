@@ -1,0 +1,8 @@
+line-length = 100
+# Home Assistant runs Python 3.12+.
+target-version = "py312"
+
+[lint.per-file-ignores]
+# HA entity classes set _attr_* class attributes to mutable literals
+# ({ColorMode.RGB}, [...]) by convention; that is the documented HA pattern.
+"custom_components/**" = ["RUF012"]
