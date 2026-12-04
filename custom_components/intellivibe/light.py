@@ -4,13 +4,20 @@ from __future__ import annotations
 
 from typing import Any
 
-from homeassistant.components.light import ATTR_BRIGHTNESS, ATTR_RGB_COLOR, ColorMode, LightEntity
+from homeassistant.components.light import (
+    ATTR_BRIGHTNESS,
+    ATTR_EFFECT,
+    ATTR_RGB_COLOR,
+    ColorMode,
+    LightEntity,
+    LightEntityFeature,
+)
 from homeassistant.core import HomeAssistant, callback
-from homeassistant.helpers.device_info import DeviceInfo
+from homeassistant.helpers.device_registry import DeviceInfo
 from homeassistant.helpers.entity_platform import AddConfigEntryEntitiesCallback
 from homeassistant.helpers.event import async_call_later
 from homeassistant.helpers.update_coordinator import CoordinatorEntity
-from pyintellivibe import IntelliVibeDevice, Light
+from pyintellivibe import COLOR_SHOWS, IntelliVibeDevice, Light
 
 from .const import DOMAIN, WRITE_SETTLE_SECONDS
 from .coordinator import IntelliVibeConfigEntry, IntelliVibeCoordinator
@@ -48,6 +55,8 @@ class IntelliVibeLight(CoordinatorEntity[IntelliVibeCoordinator], LightEntity):
     _attr_name = None  # the device (zone) name is the entity name
     _attr_supported_color_modes = {ColorMode.RGB}
     _attr_color_mode = ColorMode.RGB
+    _attr_supported_features = LightEntityFeature.EFFECT
+    _attr_effect_list = list(COLOR_SHOWS.values())
 
     def __init__(
         self, coordinator: IntelliVibeCoordinator, device_id: str, zone: int
@@ -95,12 +104,20 @@ class IntelliVibeLight(CoordinatorEntity[IntelliVibeCoordinator], LightEntity):
     def rgb_color(self) -> tuple[int, int, int] | None:
         return self._light.rgb if self._light else None
 
+    @property
+    def effect(self) -> str | None:
+        return self._light.color_show_name if self._light else None
+
     async def async_turn_on(self, **kwargs: Any) -> None:
-        """Turn on, optionally setting brightness and/or colour."""
+        """Turn on, optionally setting brightness, colour, or a colour show."""
         call: dict[str, Any] = {"on": True}
         if (brightness := kwargs.get(ATTR_BRIGHTNESS)) is not None:
             call["brightness"] = _ha_to_device_brightness(brightness)
-        if (rgb := kwargs.get(ATTR_RGB_COLOR)) is not None:
+        if (effect := kwargs.get(ATTR_EFFECT)) is not None:
+            # A colour show and a single colour are mutually exclusive; the
+            # library clears the colour when a show is set.
+            call["color_show"] = effect
+        elif (rgb := kwargs.get(ATTR_RGB_COLOR)) is not None:
             call["color"] = "#{:02x}{:02x}{:02x}".format(*rgb)
         await self._async_write(call)
 

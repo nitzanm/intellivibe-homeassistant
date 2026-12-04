@@ -3,10 +3,10 @@
   "name": "Pentair IntelliVibe",
   "codeowners": [],
   "config_flow": true,
-  "documentation": "https://github.com/nitzan/intellivibe-homeassistant",
+  "documentation": "https://github.com/nitzanm/intellivibe-homeassistant",
   "integration_type": "hub",
   "iot_class": "cloud_polling",
-  "issue_tracker": "https://github.com/nitzan/intellivibe-homeassistant/issues",
-  "requirements": ["pyintellivibe>=0.1.0"],
+  "issue_tracker": "https://github.com/nitzanm/intellivibe-homeassistant/issues",
+  "requirements": ["pyintellivibe @ https://github.com/nitzanm/pyintellivibe/archive/refs/heads/master.tar.gz"],
   "version": "0.1.0"
 }
