@@ -16,5 +16,10 @@ CONF_REFRESH_TOKEN: Final = "refresh_token"
 # pypentair TooManyRequestsException gotcha with aggressive polling).
 UPDATE_INTERVAL: Final = timedelta(seconds=60)
 
-# Writes take a few seconds to propagate to reads; refresh shortly after a command.
-WRITE_SETTLE_SECONDS: Final = 5
+# Writes take a few seconds to propagate before a read reflects them (observed
+# ~3-5s against a live CLW1). After a command we show the commanded value
+# optimistically, then reconcile with a real poll once the device has settled.
+WRITE_SETTLE_SECONDS: Final = 8
+# Hard cap on how long an optimistic value may stick, so a failed/slow reconcile
+# can never leave the UI permanently wrong.
+OPTIMISTIC_TIMEOUT_SECONDS: Final = 25

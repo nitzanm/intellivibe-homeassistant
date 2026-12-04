@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import time
 from typing import Any
 
 from homeassistant.components.light import (
@@ -12,15 +13,17 @@ from homeassistant.components.light import (
     LightEntity,
     LightEntityFeature,
 )
-from homeassistant.core import HomeAssistant, callback
+from homeassistant.core import CALLBACK_TYPE, HomeAssistant, callback
 from homeassistant.helpers.device_registry import DeviceInfo
 from homeassistant.helpers.entity_platform import AddConfigEntryEntitiesCallback
 from homeassistant.helpers.event import async_call_later
 from homeassistant.helpers.update_coordinator import CoordinatorEntity
 from pyintellivibe import COLOR_SHOWS, IntelliVibeDevice, Light
 
-from .const import DOMAIN, WRITE_SETTLE_SECONDS
+from .const import DOMAIN, OPTIMISTIC_TIMEOUT_SECONDS, WRITE_SETTLE_SECONDS
 from .coordinator import IntelliVibeConfigEntry, IntelliVibeCoordinator
+
+_MISSING = object()
 
 
 async def async_setup_entry(
@@ -49,7 +52,13 @@ def _device_to_ha_brightness(value: int | None) -> int | None:
 
 
 class IntelliVibeLight(CoordinatorEntity[IntelliVibeCoordinator], LightEntity):
-    """A single IntelliVibe light zone."""
+    """A single IntelliVibe light zone.
+
+    Control is over the Pentair cloud, and a write takes a few seconds before a
+    read reflects it. To avoid the UI flapping back to the old value, each command
+    sets an *optimistic* override that the state properties return until a real
+    poll (scheduled ``WRITE_SETTLE_SECONDS`` later) has had time to catch up.
+    """
 
     _attr_has_entity_name = True
     _attr_name = None  # the device (zone) name is the entity name
@@ -65,6 +74,9 @@ class IntelliVibeLight(CoordinatorEntity[IntelliVibeCoordinator], LightEntity):
         self._device_id = device_id
         self._zone = zone
         self._attr_unique_id = f"{device_id}_zone{zone}"
+        self._optimistic: dict[str, Any] | None = None
+        self._optimistic_expiry = 0.0
+        self._cancel_settle: CALLBACK_TYPE | None = None
         self._attr_device_info = DeviceInfo(
             identifiers={(DOMAIN, device_id)},
             manufacturer="Pentair",
@@ -83,6 +95,12 @@ class IntelliVibeLight(CoordinatorEntity[IntelliVibeCoordinator], LightEntity):
             return None
         return next((light for light in device.lights if light.zone == self._zone), None)
 
+    def _opt(self, key: str) -> Any:
+        """Return the optimistic override for ``key`` while active, else ``_MISSING``."""
+        if self._optimistic is not None and time.monotonic() < self._optimistic_expiry:
+            return self._optimistic.get(key, _MISSING)
+        return _MISSING
+
     @property
     def available(self) -> bool:
         return super().available and self._light is not None
@@ -94,46 +112,88 @@ class IntelliVibeLight(CoordinatorEntity[IntelliVibeCoordinator], LightEntity):
 
     @property
     def is_on(self) -> bool | None:
+        if (value := self._opt("on")) is not _MISSING:
+            return value
         return self._light.on if self._light else None
 
     @property
     def brightness(self) -> int | None:
+        if (value := self._opt("brightness")) is not _MISSING:
+            return value
         return _device_to_ha_brightness(self._light.brightness) if self._light else None
 
     @property
     def rgb_color(self) -> tuple[int, int, int] | None:
+        if (value := self._opt("rgb")) is not _MISSING:
+            return value
         return self._light.rgb if self._light else None
 
     @property
     def effect(self) -> str | None:
+        if (value := self._opt("effect")) is not _MISSING:
+            return value
         return self._light.color_show_name if self._light else None
 
     async def async_turn_on(self, **kwargs: Any) -> None:
         """Turn on, optionally setting brightness, colour, or a colour show."""
         call: dict[str, Any] = {"on": True}
+        optimistic: dict[str, Any] = {"on": True}
         if (brightness := kwargs.get(ATTR_BRIGHTNESS)) is not None:
             call["brightness"] = _ha_to_device_brightness(brightness)
+            optimistic["brightness"] = brightness
         if (effect := kwargs.get(ATTR_EFFECT)) is not None:
             # A colour show and a single colour are mutually exclusive; the
             # library clears the colour when a show is set.
             call["color_show"] = effect
+            optimistic["effect"] = effect
+            optimistic["rgb"] = None
         elif (rgb := kwargs.get(ATTR_RGB_COLOR)) is not None:
             call["color"] = "#{:02x}{:02x}{:02x}".format(*rgb)
-        await self._async_write(call)
+            optimistic["rgb"] = rgb
+            optimistic["effect"] = None
+        await self._async_write(call, optimistic)
 
     async def async_turn_off(self, **kwargs: Any) -> None:
         """Turn off."""
-        await self._async_write({"on": False})
+        await self._async_write({"on": False}, {"on": False})
 
-    async def _async_write(self, call: dict[str, Any]) -> None:
-        await self.hass.async_add_executor_job(
-            lambda: self.coordinator.client.set_light(self._device_id, self._zone, **call)
+    async def _async_write(self, call: dict[str, Any], optimistic: dict[str, Any]) -> None:
+        # Show the commanded value immediately, and hold it until a real poll
+        # (after the device has propagated) can confirm it.
+        self._optimistic = optimistic
+        self._optimistic_expiry = time.monotonic() + OPTIMISTIC_TIMEOUT_SECONDS
+        self.async_write_ha_state()
+        try:
+            await self.hass.async_add_executor_job(
+                lambda: self.coordinator.client.set_light(self._device_id, self._zone, **call)
+            )
+        except Exception:
+            # The write failed — drop the optimistic value so the UI reverts.
+            self._clear_optimistic()
+            self.async_write_ha_state()
+            raise
+        if self._cancel_settle is not None:
+            self._cancel_settle()
+        self._cancel_settle = async_call_later(
+            self.hass, WRITE_SETTLE_SECONDS, self._async_settle
         )
-        # Writes take a few seconds to propagate; refresh shortly after.
-        async_call_later(
-            self.hass, WRITE_SETTLE_SECONDS, self._delayed_refresh
-        )
+
+    async def _async_settle(self, _now: Any) -> None:
+        self._cancel_settle = None
+        # Pull fresh data (the device has had time to propagate the write), then
+        # drop the optimistic override so the real value is shown. Interim polls
+        # do NOT clear it, so an unrelated refresh mid-propagation can't flap.
+        await self.coordinator.async_request_refresh()
+        self._clear_optimistic()
+        self.async_write_ha_state()
 
     @callback
-    def _delayed_refresh(self, _now: Any) -> None:
-        self.hass.async_create_task(self.coordinator.async_request_refresh())
+    def _clear_optimistic(self) -> None:
+        self._optimistic = None
+        self._optimistic_expiry = 0.0
+
+    async def async_will_remove_from_hass(self) -> None:
+        if self._cancel_settle is not None:
+            self._cancel_settle()
+            self._cancel_settle = None
+        await super().async_will_remove_from_hass()
