@@ -2,7 +2,9 @@
 
 from __future__ import annotations
 
+import asyncio
 import logging
+from typing import Any
 
 from homeassistant.config_entries import ConfigEntry
 from homeassistant.core import HomeAssistant
@@ -41,12 +43,25 @@ class IntelliVibeCoordinator(DataUpdateCoordinator[dict[str, IntelliVibeDevice]]
             update_interval=UPDATE_INTERVAL,
         )
         self.client = client
+        # All cloud calls share one pypentair account object (tokens, SigV4
+        # signer, refresh). Serialise them so concurrent writes can't reach the
+        # cloud out of order (which made rapid colour changes land on the wrong
+        # value) and a poll can't race a write's token refresh.
+        self._api_lock = asyncio.Lock()
 
     async def _async_update_data(self) -> dict[str, IntelliVibeDevice]:
         try:
-            devices = await self.hass.async_add_executor_job(self.client.get_devices)
+            async with self._api_lock:
+                devices = await self.hass.async_add_executor_job(self.client.get_devices)
         except IntelliVibeAuthError as err:
             raise ConfigEntryAuthFailed(str(err)) from err
         except IntelliVibeApiError as err:
             raise UpdateFailed(str(err)) from err
         return {device.device_id: device for device in devices}
+
+    async def async_set_light(self, device_id: str, zone: int, **call: Any) -> Any:
+        """Write one zone's state, serialised against all other cloud calls."""
+        async with self._api_lock:
+            return await self.hass.async_add_executor_job(
+                lambda: self.client.set_light(device_id, zone, **call)
+            )

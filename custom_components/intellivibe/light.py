@@ -164,9 +164,7 @@ class IntelliVibeLight(CoordinatorEntity[IntelliVibeCoordinator], LightEntity):
         self._optimistic_expiry = time.monotonic() + OPTIMISTIC_TIMEOUT_SECONDS
         self.async_write_ha_state()
         try:
-            await self.hass.async_add_executor_job(
-                lambda: self.coordinator.client.set_light(self._device_id, self._zone, **call)
-            )
+            await self.coordinator.async_set_light(self._device_id, self._zone, **call)
         except Exception:
             # The write failed — drop the optimistic value so the UI reverts.
             self._clear_optimistic()
