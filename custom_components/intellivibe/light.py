@@ -20,7 +20,12 @@ from homeassistant.helpers.event import async_call_later
 from homeassistant.helpers.update_coordinator import CoordinatorEntity
 from pyintellivibe import COLOR_SHOWS, IntelliVibeDevice, Light
 
-from .const import DOMAIN, OPTIMISTIC_TIMEOUT_SECONDS, WRITE_SETTLE_SECONDS
+from .const import (
+    DOMAIN,
+    OPTIMISTIC_TIMEOUT_SECONDS,
+    RECONCILE_RETRY_SECONDS,
+    WRITE_SETTLE_SECONDS,
+)
 from .coordinator import IntelliVibeConfigEntry, IntelliVibeCoordinator
 
 _MISSING = object()
@@ -178,10 +183,30 @@ class IntelliVibeLight(CoordinatorEntity[IntelliVibeCoordinator], LightEntity):
 
     async def _async_settle(self, _now: Any) -> None:
         self._cancel_settle = None
-        # Pull fresh data (the device has had time to propagate the write), then
-        # drop the optimistic override so the real value is shown. Interim polls
-        # do NOT clear it, so an unrelated refresh mid-propagation can't flap.
+        # Pull fresh data (the device has had time to propagate the write).
         await self.coordinator.async_request_refresh()
+        # The cloud is eventually consistent: a read in the seconds after a write
+        # can still return the pre-write value. If the fresh on/off state
+        # disagrees with what we just commanded, treat it as lag — keep holding
+        # the optimistic value and poll again, until a read confirms it or the
+        # optimistic window expires. This stops a stale read from emitting a
+        # phantom state change that a two-way sync automation would amplify into
+        # a real, opposite command (the "flips back ~10s later" bug).
+        intended_on = self._optimistic.get("on") if self._optimistic else None
+        light = self._light
+        if (
+            intended_on is not None
+            and light is not None
+            and light.on != intended_on
+            and time.monotonic() < self._optimistic_expiry
+        ):
+            self._cancel_settle = async_call_later(
+                self.hass, RECONCILE_RETRY_SECONDS, self._async_settle
+            )
+            return
+        # Confirmed, or the optimistic window expired (accept reality): drop the
+        # override so the real value is shown. Interim polls do NOT clear it, so
+        # an unrelated refresh mid-propagation can't flap.
         self._clear_optimistic()
         self.async_write_ha_state()
 
